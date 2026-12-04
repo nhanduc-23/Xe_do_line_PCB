@@ -14,16 +14,20 @@ BASE_SPEED = 780            # Tốc độ chạy thẳng
 KP = 295                    # Lực bẻ lái tỷ lệ độ lệch
 KD = 235                    # Lực hãm chống lắc đầu xe
 SLOW_K = 115                # Tự giảm tốc khi vào cua cong
-TURN_SPEED = 600            # Tốc độ xoay tại chỗ khi cua 90 độ / rẽ ngã tư
+TURN_SPEED = 600            # Tốc độ xoay tại chỗ khi cua 90 độ / rẽ ngã tư / dò lại line
 
-# --- CẤU HÌNH XỬ LÝ 5 MẮT CHẠM VẠCH (11111): NGÃ TƯ VS VẠCH ĐÍCH ---
-FINISH_HOLD_MS = 130        # Đè vạch liên tục >= 130ms (phù hợp tốc độ cao) -> Xác nhận VẠCH ĐÍCH
-CROSSINGS_BEFORE_FINISH = 0 # Đặt > 0 nếu biết trước số ngã tư (VD: 3 -> qua 3 ngã tư, vạch thứ 4 dừng)
-                            # Đặt = 0 để xe tự phân biệt Ngã tư và Vạch đích theo độ dày vạch
+# --- CẤU HÌNH ĐƯỜNG ĐỨT QUÃNG & MẤT LINE ---
+DASHED_LINE_MAX_MS = 1000    # Mất vạch < 1s (1 giây) -> Đường đứt quãng (chạy thẳng)
+                            # Mất vạch >= 1s (1 giây) -> Mất line thật (xoay tự dò lại line)
 
-# Kịch bản rẽ tại từng ngã tư gặp phải: 'S' (Đi thẳng), 'L' (Rẽ trái), 'R' (Rẽ phải)
+# --- CẤU HÌNH XỬ LÝ NGÃ TƯ, NGÃ BA & VẠCH ĐÍCH ---
+FINISH_HOLD_MS = 1500       # Đè vạch 5 mắt < 1500ms -> Ngã tư / Ngã 3 chữ T | >= 1500ms -> VẠCH ĐÍCH
+CROSSINGS_BEFORE_FINISH = 0 # Đặt > 0 nếu biết trước số giao lộ (VD: 3 -> qua 3 giao lộ, vạch thứ 4 dừng)
+                            # Đặt = 0 để xe tự phân biệt giao lộ và vạch đích theo thời gian 1,5s
+
+# Kịch bản rẽ tại từng giao lộ (ngã tư / ngã ba) gặp phải: 'S' (Đi thẳng), 'L' (Rẽ trái), 'R' (Rẽ phải)
 CROSS_ACTIONS = ['S', 'S', 'S', 'S', 'S', 'S']
-DEFAULT_T_TURN = 'L'        # Hướng rẽ mặc định nếu gặp ngã ba chữ T mà kịch bản đang để 'S'
+DEFAULT_T_TURN = 'L'        # Hướng rẽ mặc định khi gặp ngã ba chữ T (phía trước hết đường)
 
 # ==============================================================================
 # 2. DRIVER MÀN HÌNH OLED SSD1306 TÍCH HỢP SẴN
@@ -60,9 +64,8 @@ class SSD1306_I2C(framebuf.FrameBuffer):
             self.i2c.writeto(self.addr, b'\x40' + self.buffer[start:start + self.width])
 
 # ==============================================================================
-# 3. KHỞI TẠO CHÂN GPIO THEO ĐÚNG SƠ ĐỒ NGUYÊN LÝ
+# 3. KHỞI TẠO CHÂN GPIO THEO ĐÚNG SƠ ĐỒ MẠCH
 # ==============================================================================
-# Cảm biến 5 mắt từ Trái (OUT1) sang Phải (OUT5)
 sensor_pins = [
     Pin(32, Pin.IN),  # OUT1 - Trái ngoài
     Pin(34, Pin.IN),  # OUT2 - Trái trong
@@ -146,16 +149,16 @@ def update_oled(status_text, sensors, cross_count=0, run_sec=0.0):
     oled.text("DO LINE NHANH", 0, 0)
     oled.text("TT: " + status_text, 0, 14)
     oled.text("M: " + " ".join(["#" if x else "." for x in sensors]), 0, 28)
-    oled.text("Nga tu: {}".format(cross_count), 0, 42)
+    oled.text("Giao lo: {}".format(cross_count), 0, 42)
     oled.text("Time: {:.1f}s".format(run_sec), 0, 54)
     oled.show()
 
 # ==============================================================================
-# 5. THUẬT TOÁN CHÍNH: ADAPTIVE PD + FSM XỬ LÝ CUA, NGÃ TƯ, NGÃ BA & VẠCH ĐÍCH
+# 5. THUẬT TOÁN CHÍNH: ADAPTIVE PD + FSM (NGÃ TƯ, NGÃ 3, ĐỨT QUÃNG, MẤT LINE)
 # ==============================================================================
 WEIGHTS = [-2.0, -1.0, 0.0, 1.0, 2.0]
-CORNER_CONFIRM_MS = 28      # Thời gian xác nhận góc vuông (chống nhận nhầm khi vào ngã tư lệch)
-CROSS_COOLDOWN_MS = 250     # Thời gian chống đếm lặp 1 ngã tư 2 lần
+CORNER_CONFIRM_MS = 28      # Thời gian kiểm tra để phân biệt: Cua 90° vs Ngã 3 nhánh bên vs Ngã tư
+CROSS_COOLDOWN_MS = 250     # Thời gian khóa chống đếm lặp 1 giao lộ 2 lần
 
 def execute_90_turn(direction, turn_speed):
     """Xoay vuông góc 90 độ có kiểm soát và tự dừng ngay khi mắt giữa bắt lại line"""
@@ -235,24 +238,48 @@ def run_robot():
 
         # --- ĐANG CHẠY: MÁY TRẠNG THÁI HỮU HẠN (FSM) ---
         elapsed_sec = time.ticks_diff(now, run_start_ms) / 1000.0
+        status_label = "DANG CHAY"
 
-        # 1. XÁC NHẬN GÓC CUA 90 ĐỘ
+        # 1. PHÂN LOẠI GÓC NHÁNH: NGÃ TƯ/T (5 MẮT) VS NGÃ 3 NHÁNH BÊN (|- / -|) VS CUA 90°
         if state == "CONFIRM_CORNER":
             if active_count == 5:
+                # Mở rộng ra cả 5 mắt -> Đây là Ngã tư (+), Ngã 3 chữ T hoặc Vạch đích
                 state = "ALL_BLACK"
                 all_black_start = now
                 set_motor(int(BASE_SPEED * 0.75), int(BASE_SPEED * 0.75))
+
             elif time.ticks_diff(now, corner_start) >= CORNER_CONFIRM_MS:
-                update_oled("CUA 90 " + corner_dir, s, cross_count, elapsed_sec)
-                execute_90_turn(corner_dir, TURN_SPEED)
-                last_error = -1.5 if corner_dir == 'L' else 1.5
-                state = "FOLLOW"
+                # Sau 28ms đi qua nhánh ngang, kiểm tra phía trước còn đường thẳng (s[2] == 1) hay không
+                if s[2] == 1:
+                    # Vẫn còn line thẳng phía trước -> NGÃ BA NHÁNH BÊN (|- hoặc -|)
+                    action = CROSS_ACTIONS[cross_count] if cross_count < len(CROSS_ACTIONS) else 'S'
+                    cross_count += 1
+                    cross_cooldown_until = time.ticks_add(now, CROSS_COOLDOWN_MS)
+
+                    buzzer.value(1)
+                    beep_off_time = time.ticks_add(now, 55)
+
+                    if action == corner_dir:
+                        update_oled("NGA 3 RE " + action, s, cross_count, elapsed_sec)
+                        execute_90_turn(action, TURN_SPEED)
+                        last_error = -1.5 if action == 'L' else 1.5
+                    else:
+                        update_oled("NGA 3 THANG {}".format(cross_count), s, cross_count, elapsed_sec)
+                        last_error = 0.0
+                    state = "FOLLOW"
+                else:
+                    # Phía trước hết đường thẳng -> GÓC CUA VUÔNG 90°
+                    update_oled("CUA 90 " + corner_dir, s, cross_count, elapsed_sec)
+                    execute_90_turn(corner_dir, TURN_SPEED)
+                    last_error = -1.5 if corner_dir == 'L' else 1.5
+                    state = "FOLLOW"
             else:
                 set_motor(int(BASE_SPEED * 0.7), int(BASE_SPEED * 0.7))
 
-        # 2. XỬ LÝ 5 MẮT CHẠM VẠCH (NGÃ TƯ '+' / NGÃ BA 'T' / VẠCH ĐÍCH)
+        # 2. XỬ LÝ 5 MẮT CHẠM VẠCH (NGÃ TƯ '+' / NGÃ BA CHỮ 'T' / VẠCH ĐÍCH)
         elif state == "ALL_BLACK":
             held_black_ms = time.ticks_diff(now, all_black_start)
+            status_label = "CHECK VACH"
 
             is_finish_pad = (active_count >= 4 and held_black_ms >= FINISH_HOLD_MS)
             is_finish_count = (CROSSINGS_BEFORE_FINISH > 0 and cross_count >= CROSSINGS_BEFORE_FINISH)
@@ -264,6 +291,7 @@ def run_robot():
                 beep_blocking(120, 3)
                 continue
 
+            # Thoát khỏi vạch ngang trước 1,5 giây -> Xác nhận là Ngã tư hoặc Ngã ba chữ T
             if active_count <= 3:
                 action = CROSS_ACTIONS[cross_count] if cross_count < len(CROSS_ACTIONS) else 'S'
                 cross_count += 1
@@ -272,41 +300,49 @@ def run_robot():
                 buzzer.value(1)
                 beep_off_time = time.ticks_add(now, 55)
 
+                # Nếu sau vạch ngang không còn đường thẳng (active_count == 0) -> NGÃ BA CHỮ T
                 if action == 'S' and active_count == 0:
                     action = DEFAULT_T_TURN
 
                 if action in ('L', 'R'):
-                    update_oled("NGA TU RE " + action, s, cross_count, elapsed_sec)
+                    update_oled("NGA 3/4 RE " + action, s, cross_count, elapsed_sec)
                     execute_90_turn(action, TURN_SPEED)
                     last_error = -1.5 if action == 'L' else 1.5
                 else:
                     update_oled("QUA NGA TU {}".format(cross_count), s, cross_count, elapsed_sec)
 
+                lost_start = 0
                 state = "FOLLOW"
             else:
                 set_motor(int(BASE_SPEED * 0.75), int(BASE_SPEED * 0.75))
 
-        # 3. BÁM LINE THƯỜNG (ADAPTIVE PD)
+        # 3. BÁM LINE THƯỜNG, ĐƯỜNG ĐỨT QUÃNG (< 1s) & TỰ DÒ LẠI LINE (>= 1s)
         elif state == "FOLLOW":
             in_cooldown = time.ticks_diff(now, cross_cooldown_until) < 0
 
+            # A. Cả 5 mắt chạm vạch (11111)
             if active_count == 5 and not in_cooldown:
+                lost_start = 0
                 state = "ALL_BLACK"
                 all_black_start = now
                 set_motor(int(BASE_SPEED * 0.75), int(BASE_SPEED * 0.75))
 
+            # B. Nghi ngờ góc cua 90 độ hoặc Ngã 3 nhánh bên (|- / -|)
             elif not in_cooldown and (s[0] == 1 and s[1] == 1 and s[2] == 1 and s[4] == 0):
+                lost_start = 0
                 state = "CONFIRM_CORNER"
                 corner_dir = 'L'
                 corner_start = now
                 set_motor(int(BASE_SPEED * 0.7), int(BASE_SPEED * 0.7))
 
             elif not in_cooldown and (s[4] == 1 and s[3] == 1 and s[2] == 1 and s[0] == 0):
+                lost_start = 0
                 state = "CONFIRM_CORNER"
                 corner_dir = 'R'
                 corner_start = now
                 set_motor(int(BASE_SPEED * 0.7), int(BASE_SPEED * 0.7))
 
+            # C. Bám line mượt bằng PD thích nghi
             elif 1 <= active_count <= 4:
                 lost_start = 0
                 error = sum(w * val for w, val in zip(WEIGHTS, s)) / active_count
@@ -318,21 +354,26 @@ def run_robot():
                 set_motor(dynamic_base + correction, dynamic_base - correction)
                 last_error = error
 
+            # D. Mất vạch (00000): Phân tách bằng mốc 0,5 giây (500ms)
             else:
                 if lost_start == 0:
                     lost_start = now
                 lost_ms = time.ticks_diff(now, lost_start)
 
-                if lost_ms < 100:
+                if lost_ms < DASHED_LINE_MAX_MS:
+                    # Dưới 1 giây -> ĐƯỜNG ĐỨT QUÃNG: giữ thẳng lái chạy qua khoảng trống
+                    status_label = "DUT QUANG"
                     set_motor(BASE_SPEED, BASE_SPEED)
                 else:
+                    # Từ 1 giây trở lên -> MẤT LINE THẬT: tự xoay tại chỗ dò lại line
+                    status_label = "DO LAI LINE"
                     if last_error < 0:
                         set_motor(-TURN_SPEED, TURN_SPEED)
                     else:
                         set_motor(TURN_SPEED, -TURN_SPEED)
 
         if time.ticks_diff(now, last_oled_ms) > 150:
-            update_oled("DANG CHAY", s, cross_count, elapsed_sec)
+            update_oled(status_label, s, cross_count, elapsed_sec)
             last_oled_ms = now
 
         time.sleep_ms(2)
